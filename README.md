@@ -13,7 +13,7 @@ RTL-SDR --USB--> rtl_tcp (port 1234) --> qo100_lock.py (port 1235) --> SDR++ ("R
                                           removes offset + drift
 ```
 
-By **KD3CSR**. MIT licensed.
+By **KD3CSR** & Claude AI.
 
 ## Features
 
