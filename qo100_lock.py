@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 qo100_lock.py  -  QO-100 beacon-lock proxy for SDR++ (any version with the rtl_tcp source)
-by KD3CSR - MIT licence
+by KD3CSR - MIT licence - v1.1
 
    RTL-SDR --USB--> rtl_tcp.exe (port 1234) --> THIS PROXY (port 1235) --> SDR++ (rtl_tcp source)
 
@@ -55,6 +55,11 @@ class Tracker:
         self.csv = open(a.csv, "a", buffering=1) if a.csv else None
         threading.Thread(target=self.worker, daemon=True).start()
 
+    def close(self):
+        self.q.put(None)
+        if self.csv:
+            self.csv.close()
+
     # ---------- helpers ----------
     def target_if(self):
         """where the beacon should sit (Hz from dongle centre) if LNB and dongle were perfect"""
@@ -82,29 +87,29 @@ class Tracker:
     # ---------- stream path (main thread) ----------
     def process(self, raw):
         """raw: uint8 array (even length). returns uint8 array."""
-        with self.lock:
+        with self.lock:                       # state shared with control + worker threads
             fs, center = self.fs, self.center
-        if fs is None or center is None:
-            return raw
-        n = raw.size // 2
-        t0 = self.t
-        # feed measurement accumulator
-        if t0 >= self.blank_until:
-            if self.acc_t0 is None:
-                self.acc_t0 = t0
-            self.acc.append(raw)
-            self.acc_n += n
-            M = int(round(self.a.meas * fs))
-            if self.acc_n >= M:
-                buf = np.concatenate(self.acc)[: 2 * M]
-                job = (buf, fs, center, self.acc_t0)
-                self.acc, self.acc_n, self.acc_t0 = [], 0, None
-                try:
-                    self.q.put_nowait(job)
-                except queue.Full:
-                    pass
-        self.t = t0 + n / fs
-        if not self.have:
+            if fs is None or center is None:
+                return raw
+            n = raw.size // 2
+            t0 = self.t
+            if t0 >= self.blank_until:        # feed the measurement accumulator
+                if self.acc_t0 is None:
+                    self.acc_t0 = t0
+                self.acc.append(raw)
+                self.acc_n += n
+                M = int(round(self.a.meas * fs))
+                if self.acc_n >= M:
+                    buf = np.concatenate(self.acc)[: 2 * M]
+                    job = (buf, fs, center, self.acc_t0)
+                    self.acc, self.acc_n, self.acc_t0 = [], 0, None
+                    try:
+                        self.q.put_nowait(job)
+                    except queue.Full:
+                        pass
+            self.t = t0 + n / fs
+            have = self.have
+        if not have:
             return raw
         # NCO
         t = t0 + (np.arange(n) + 0.5) / fs
@@ -126,7 +131,10 @@ class Tracker:
     # ---------- measurement worker ----------
     def worker(self):
         while True:
-            buf, fs, center, t0 = self.q.get()
+            job = self.q.get()
+            if job is None:
+                return
+            buf, fs, center, t0 = job
             try:
                 res = self.measure(buf, fs, center, t0)
             except Exception as e:           # never kill the worker
@@ -166,7 +174,8 @@ class Tracker:
         f_coarse = (k[j] + W / 2.0) * df
         noise_bin = np.median(np.abs(X[::16]) ** 2) / 0.693
         coarse_snr = 10 * np.log10(sm[j] / (W * noise_bin) + 1e-20)
-        self.cand = (f_coarse - tgt, coarse_snr)
+        with self.lock:
+            self.cand = (f_coarse - tgt, coarse_snr)
         if coarse_snr < a.min_snr:
             return None
         # fine: isolate +-2 kHz around f_coarse, square (removes BPSK), find the 2*df line
@@ -232,15 +241,29 @@ class Tracker:
             if self.csv:
                 self.csv.write(f"{time.time():.1f},{self.x:.2f},{self.v:.3f},{snr:.1f}\n")
 
+    def state(self):
+        """caller holds self.lock"""
+        if not self.have:
+            return "SEARCHING"
+        if self.wide:
+            return "LOST"
+        if self.miss > 0:
+            return "HOLDOVER"
+        return "LOCKED" if self.locked else "ACQUIRING"
+
     def status(self):
         with self.lock:
             if self.fs is None:
                 return "waiting for SDR++ to connect / set frequency"
-            if self.locked:
-                return (f"LOCKED   shift {self.x/1e3:+9.4f} kHz  drift {self.v:+7.3f} Hz/s  "
-                        f"beacon line SNR {self.last_snr:4.1f} dB  centre {self.center/1e6:.4f} MHz")
-            c = f"  strongest candidate {self.cand[0]/1e3:+7.2f} kHz from expected ({self.cand[1]:.1f} dB)" if self.cand else ""
-            return f"SEARCHING (miss {self.miss}){c}   -> use --lnb-error-khz if your LNB is far off"
+            st = self.state()
+            cand = (f"  strongest candidate {self.cand[0]/1e3:+7.2f} kHz from expected "
+                    f"({self.cand[1]:.1f} dB)") if self.cand else ""
+            if st in ("LOCKED", "ACQUIRING", "HOLDOVER", "LOST"):
+                extra = {"HOLDOVER": f"  (beacon missed {self.miss}x, coasting on last drift)",
+                         "LOST": "  (holding last shift, searching wide)"}.get(st, "")
+                return (f"{st:9s} shift {self.x/1e3:+9.4f} kHz  drift {self.v:+7.3f} Hz/s  "
+                        f"beacon line SNR {self.last_snr:4.1f} dB  centre {self.center/1e6:.4f} MHz{extra}")
+            return f"SEARCHING (miss {self.miss}){cand}   -> use --lnb-error-khz if your LNB is far off"
 
 
 def control_loop(client, upstream, trk, stop):
@@ -280,15 +303,27 @@ def serve(a):
             print(f"cannot reach rtl_tcp at {a.up_host}:{a.up_port}: {e}\nstart rtl_tcp first.")
             client.close()
             continue
-        up.settimeout(None)
         for s in (client, up):
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        hdr = b""
+        try:
+            up.settimeout(10)                 # rtl_tcp answers at once unless it is busy
+            while len(hdr) < 12:
+                chunk = up.recv(12 - len(hdr))
+                if not chunk:
+                    raise ConnectionError("rtl_tcp closed the connection")
+                hdr += chunk
+            up.settimeout(None)
+            client.sendall(hdr)
+        except (OSError, ConnectionError) as e:
+            print(f"rtl_tcp handshake failed ({e}).\n"
+                  "Is another program (or an old lock window) already connected to rtl_tcp? "
+                  "It serves one client at a time.")
+            client.close()
+            up.close()
+            continue
         trk = Tracker(a)
         stop = threading.Event()
-        hdr = b""
-        while len(hdr) < 12:
-            hdr += up.recv(12 - len(hdr))
-        client.sendall(hdr)
         threading.Thread(target=control_loop, args=(client, up, trk, stop), daemon=True).start()
 
         def stat():
@@ -314,6 +349,7 @@ def serve(a):
         stop.set()
         client.close()
         up.close()
+        trk.close()
         print("session ended")
 
 
@@ -330,6 +366,7 @@ def main():
     p.add_argument("--min-snr", type=float, default=6.0, help="min coarse SNR dB")
     p.add_argument("--min-line", type=float, default=8.0, help="min beacon-line SNR dB")
     p.add_argument("--csv", default="", help="append shift/drift log (time,shift_Hz,drift_Hz/s,snr)")
+    p.add_argument("--version", action="version", version="qo100_lock 1.1")
     a = p.parse_args()
     a.up_host, a.up_port = a.upstream.rsplit(":", 1)
     a.up_port = int(a.up_port)

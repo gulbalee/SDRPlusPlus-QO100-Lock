@@ -13,7 +13,7 @@ RTL-SDR --USB--> rtl_tcp (port 1234) --> qo100_lock.py (port 1235) --> SDR++ ("R
                                           removes offset + drift
 ```
 
-By **KD3CSR** & Claude AI.
+By **KD3CSR**. MIT licensed.
 
 ## Features
 
@@ -58,7 +58,17 @@ By **KD3CSR** & Claude AI.
    | Sample rate | 1.024 MHz or higher (1.92 MHz works well)                   |
    | Bias-T      | leave off if you started `rtl_tcp` with `-T`                |
 
-5. Press **Play**. The lock window should go from `SEARCHING` to `LOCKED`:
+5. Press **Play**. The lock window reports one of these states:
+
+   | State | Meaning |
+   |---|---|
+   | `SEARCHING` | no beacon found yet; the stream passes through unchanged |
+   | `ACQUIRING` | beacon found, loop settling (first few measurements) |
+   | `LOCKED` | tracking normally |
+   | `HOLDOVER` | beacon briefly missed; coasting on the last drift estimate |
+   | `LOST` | too many misses; last shift held while searching wide again |
+
+   A healthy line looks like:
 
    ```
    LOCKED   shift  +25.0103 kHz  drift  +1.427 Hz/s  beacon line SNR 49.9 dB  centre 739.6550 MHz
@@ -101,9 +111,16 @@ makes SDR++'s frequency scale come out right.
 
 ## Test results
 
-- **Simulation** (`python tests/simulate.py 40 1.0`): LNB 25 kHz off, drifting ~3 Hz/s with a ±4 Hz
-  wobble. Locks in about 2 s; a test tone stays within about ±5 Hz of nominal, versus about 25 kHz
-  off unlocked.
+- **Simulation** (`python tests/simulate.py [seconds] [speed] [scenario]`, exit code 0 = pass): fake
+  `rtl_tcp` with an LNB 25 kHz off, drifting ~3 Hz/s with a ±4 Hz wobble. A test tone must stay
+  within 15 Hz of nominal after lock (unlocked it is about 25 kHz off).
+
+  | Scenario | What it does | Result (v1.1) |
+  |---|---|---|
+  | `drift` | offset + drift + wobble | pass, worst ≈ 5 Hz |
+  | `jump` | 250 Hz step at t = 15 s | pass; error decays back within ~15 s |
+  | `dropout` | beacon off for 5 s | pass; `HOLDOVER`, error stays < 10 Hz, re-locks |
+  | `weak` | all signals 28 dB weaker (beacon line SNR ≈ 31 dB) | pass, worst ≈ 5 Hz |
 - **Real hardware:** Windows 10, SDR++ 1.0.4, RTL-SDR (R820T) behind a Ku-band LNB — the
   frequency no longer runs away.
 
@@ -124,6 +141,10 @@ makes SDR++'s frequency scale come out right.
   about 0.7 s; the last shift is kept.
 - The output is re-quantised to 8 bits (a small amount of extra noise).
 - Fast phase jitter from a noisy LNB cannot be removed — only offset and slow drift.
+- The lock picks the strongest narrow signal near the expected beacon position. Keep
+  `--search-khz` small, and note that stations on the transponder are supposed to be weaker than the
+  beacon; if a stronger signal sits in the search window it can be mistaken for the beacon.
+- The simulator generates synthetic signals only; it is not a substitute for on-air testing.
 - RTL-SDR via `rtl_tcp` only. Other SDRs would need a different front end.
 
 ## Related projects
@@ -131,6 +152,14 @@ makes SDR++'s frequency scale come out right.
 QO-100 beacon locking exists in other software, which inspired this: SDR Console's Geostationary
 Beacon, SDRangel's Frequency Tracker and AFC plugin, and SDRoxide. I did not find an SDR++
 equivalent, hence this proxy.
+
+## Changelog
+
+- **v1.1** — handle `rtl_tcp` closing or not answering during the handshake (10 s timeout with a
+  hint that another client may be connected); shared state accessed under one lock; worker thread
+  shut down per session; `LOCKED` / `HOLDOVER` / `LOST` states; `--version`; simulator scenarios
+  (`jump`, `dropout`, `weak`) with pass/fail exit code.
+- **v1.0** — first release.
 
 ## Contributing
 
