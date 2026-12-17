@@ -123,7 +123,8 @@ makes SDR++'s frequency scale come out right.
   | `weak` | all signals 28 dB weaker (beacon line SNR ≈ 31 dB) | pass, worst ≈ 5 Hz |
 - **Real hardware:** Windows 10, SDR++ 1.0.4, RTL-SDR (R820T) behind a Ku-band LNB — the
   frequency no longer runs away. (pic says lower CW beacon but its actually upper, my bad)
-<img width="1908" height="949" alt="image" src="https://github.com/user-attachments/assets/111c24a9-2a3e-4658-a599-6c5430e14e44" />
+
+<img width="1908" height="839" alt="image" src="https://github.com/user-attachments/assets/f293f07b-d738-4d58-9932-bbe19e3c5956" />
 
 ## Troubleshooting
 
